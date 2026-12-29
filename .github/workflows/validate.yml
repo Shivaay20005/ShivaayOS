@@ -69,7 +69,7 @@ jobs:
               ]
               assert entries, f"{path} has no active entries"
               for entry in entries:
-                  assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", entry), f"bad entry in {name}: {entry!r}"
+                  assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]*", entry), f"bad entry in {name}: {entry!r}"
               print(f"{name}: {len(entries)} entries")
 
           for rel in (
