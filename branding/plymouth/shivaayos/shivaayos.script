@@ -1,0 +1,29 @@
+# ShivaayOS Plymouth script theme
+# Black background with the golden Shivaay emblem gently breathing.
+
+Window.SetBackgroundTopColor(0.0, 0.0, 0.0);
+Window.SetBackgroundBottomColor(0.0, 0.0, 0.0);
+
+source = Image("logo.png");
+logo_size = 420;
+logo.image = source.Scale(logo_size, logo_size);
+logo.sprite = Sprite(logo.image);
+logo.x = Window.GetWidth() / 2 - logo_size / 2;
+logo.y = Window.GetHeight() / 2 - logo_size / 2;
+logo.sprite.SetX(logo.x);
+logo.sprite.SetY(logo.y);
+logo.sprite.SetOpacity(1.0);
+
+angle = 0.0;
+
+fun refresh_callback()
+{
+  angle = angle + 0.045;
+  if (angle > 6.283185)
+    {
+      angle = 0.0;
+    }
+  logo.sprite.SetOpacity(0.82 + 0.18 * Math.Sin(angle));
+}
+
+Plymouth.SetRefreshFunction(refresh_callback);

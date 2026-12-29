@@ -1,0 +1,28 @@
+# Build outputs
+dist/
+build/
+iso/
+*.iso
+*.iso.sha256
+*.squashfs
+*.squashfs.sha256
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local work directories
+work/
+tmp/
+*.log

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ShivaayOS Welcome
+Comment=Set up your ShivaayOS workstation: apps, dev tracks, doctor, cheatsheets
+Exec=shivaay-welcome
+Icon=shivaayos-logo
+Terminal=false
+Categories=System;Utility;Settings;
+Keywords=shivaay;welcome;setup;doctor;
+StartupNotify=true

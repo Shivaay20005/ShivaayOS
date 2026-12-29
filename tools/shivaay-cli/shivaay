@@ -1,0 +1,1139 @@
+#!/usr/bin/env python3
+"""ShivaayOS command line companion.
+
+Zero-dependency Python 3 (3.10+) utility installed at /usr/local/bin/shivaay.
+
+Subcommands:
+  fetch                        ASCII emblem + live system info card
+  doctor                       check the CS toolchain and print install hints
+  study start [minutes]        Pomodoro countdown (optional --block distraction sites)
+  study unblock                remove the study block from /etc/hosts
+  setup-dev [track] [--apply]  print or run package installs for a CS track
+  cheatsheet <topic>           offline CS cheatsheets (git/linux/docker/gcc/python/sql)
+
+Exit codes: 0 success, 1 runtime/permission error, 2 invalid CLI usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+VERSION = "1.0.0"
+OS_RELEASE = Path("/etc/os-release")
+HOSTS_FILE = Path("/etc/hosts")
+CONFIG_DIR = Path.home() / ".config" / "shivaayos"
+BLOCK_BEGIN = "# BEGIN SHIVAAYOS STUDY BLOCK"
+BLOCK_END = "# END SHIVAAYOS STUDY BLOCK"
+
+DEFAULT_BLOCK_DOMAINS = [
+    "reddit.com",
+    "www.reddit.com",
+    "old.reddit.com",
+    "twitter.com",
+    "www.twitter.com",
+    "x.com",
+    "www.x.com",
+    "instagram.com",
+    "www.instagram.com",
+    "facebook.com",
+    "www.facebook.com",
+    "tiktok.com",
+    "www.tiktok.com",
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "twitch.tv",
+    "www.twitch.tv",
+    "snapchat.com",
+    "www.snapchat.com",
+    "netflix.com",
+    "www.netflix.com",
+    "primevideo.com",
+    "www.primevideo.com",
+]
+
+ASCII_LOGO = [
+    "        /\\",
+    "       /  \\",
+    "      / /\\ \\",
+    "     / /  \\ \\",
+    "    /_/    \\_\\",
+    "     ||    ||",
+    "     ||    ||",
+    "  ___||____||___",
+    " |  SHIVAAY OS  |",
+    " |_______________|",
+]
+
+
+# --------------------------------------------------------------------------
+# Small terminal helpers
+# --------------------------------------------------------------------------
+class Palette:
+    """ANSI helpers that switch themselves off when colour is not wanted."""
+
+    def __init__(self) -> None:
+        self.enabled = (
+            sys.stdout.isatty()
+            and os.environ.get("NO_COLOR") is None
+            and os.environ.get("TERM", "") != "dumb"
+        )
+
+    def _wrap(self, code: str, text: str) -> str:
+        if not self.enabled:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def cyan(self, text: str) -> str:
+        return self._wrap("38;2;34;211;238", text)
+
+    def bold_cyan(self, text: str) -> str:
+        return self._wrap("1;38;2;34;211;238", text)
+
+    def saffron(self, text: str) -> str:
+        return self._wrap("38;2;255;153;51", text)
+
+    def green(self, text: str) -> str:
+        return self._wrap("38;2;95;215;95", text)
+
+    def red(self, text: str) -> str:
+        return self._wrap("38;2;255;95;95", text)
+
+    def yellow(self, text: str) -> str:
+        return self._wrap("38;2;255;196;87", text)
+
+    def dim(self, text: str) -> str:
+        return self._wrap("38;2;120;135;160", text)
+
+    def bold(self, text: str) -> str:
+        return self._wrap("1", text)
+
+
+P = Palette()
+
+
+def eprint(*args: object) -> None:
+    print(*args, file=sys.stderr)
+
+
+def human_bytes(num: float) -> str:
+    short = ("B", "KiB", "MiB", "GiB", "TiB")
+    value = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if value < 1024.0 or unit == "PiB":
+            if unit in short and unit == "B":
+                return f"{int(value)} B"
+            if unit == "KiB":
+                return f"{value:.1f} KiB"
+            return f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{value:.2f} PiB"
+
+
+def format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    if minutes or hours or days:
+        parts.append(f"{minutes}m")
+    if not parts:
+        parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+# --------------------------------------------------------------------------
+# System readers
+# --------------------------------------------------------------------------
+def read_os_release() -> dict[str, str]:
+    data: dict[str, str] = {}
+    try:
+        text = OS_RELEASE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return data
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        data[key.strip()] = value
+    return data
+
+
+def read_cpu_model() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith(("model name", "hardware", "processor\t:")):
+                if ":" in line:
+                    value = line.split(":", 1)[1].strip()
+                    if value and not value.isdigit():
+                        return value
+    except OSError:
+        pass
+    return platform.processor() or "Unknown CPU"
+
+
+def read_cpu_cores() -> int:
+    try:
+        return len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def read_meminfo() -> tuple[int, int]:
+    """Return (total_kib, available_kib) from /proc/meminfo."""
+    total = available = 0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                total = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                available = int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    if available == 0:
+        available = total // 2
+    return total, available
+
+
+def read_uptime() -> float:
+    try:
+        return float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def detect_shell() -> str:
+    shell = os.environ.get("SHELL", "")
+    return Path(shell).name if shell else "bash"
+
+
+def detect_desktop() -> str:
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or ""
+    if not desktop:
+        return "GNOME"
+    if "GNOME" in desktop.upper():
+        return "GNOME"
+    return desktop.split(":")[0]
+
+
+def count_dpkg_packages() -> int:
+    status = Path("/var/lib/dpkg/status")
+    if not status.is_file():
+        return 0
+    count = 0
+    try:
+        with status.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("Package: "):
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+# --------------------------------------------------------------------------
+# shivaay fetch
+# --------------------------------------------------------------------------
+def cmd_fetch(_args: argparse.Namespace) -> int:
+    info = read_os_release()
+    user = getpass.getuser()
+    host = socket.gethostname()
+    pretty = info.get("PRETTY_NAME", "ShivaayOS 1.0")
+    kernel = platform.release()
+    arch = platform.machine()
+    uptime = format_duration(read_uptime())
+    cpu = read_cpu_model()
+    cores = read_cpu_cores()
+    total_kib, avail_kib = read_meminfo()
+    used_kib = max(total_kib - avail_kib, 0)
+    try:
+        usage = shutil.disk_usage("/")
+        disk_total, disk_used = usage.total, usage.used
+        disk_percent = (disk_used / disk_total * 100.0) if disk_total else 0.0
+        disk_line = f"{human_bytes(disk_used)} / {human_bytes(disk_total)} ({disk_percent:.0f}%)"
+    except OSError:
+        disk_line = "unavailable"
+    pkg_count = count_dpkg_packages()
+
+    card: list[tuple[str, str]] = [
+        ("title", f"{user}@{host}"),
+        ("rule", ""),
+        ("OS", f"{pretty} {arch}"),
+        ("Kernel", kernel),
+        ("Uptime", uptime),
+        ("Packages", f"{pkg_count} (dpkg)" if pkg_count else "unknown"),
+        ("Shell", f"{detect_shell()} + shivaay"),
+        ("Desktop", f"{detect_desktop()} ({os.environ.get('XDG_SESSION_TYPE', 'display').lower()})"),
+        ("CPU", f"{cpu} ({cores} threads)"),
+        ("Memory", f"{human_bytes(used_kib * 1024)} / {human_bytes(total_kib * 1024)}"),
+        ("Disk /", disk_line),
+        ("Terminal", os.environ.get("TERM_PROGRAM") or Path(os.environ.get("TERM", "tty")).name),
+    ]
+
+    rendered: list[str] = []
+    for kind, value in card:
+        if kind == "title":
+            rendered.append(P.bold_cyan(value))
+        elif kind == "rule":
+            rendered.append(P.dim("─" * 34))
+        else:
+            rendered.append(f"{P.cyan(kind + ':')} {P.bold(value)}")
+
+    print()
+    logo_width = max(len(line) for line in ASCII_LOGO) + 3
+    rows = max(len(ASCII_LOGO), len(rendered))
+    for index in range(rows):
+        left_plain = ASCII_LOGO[index] if index < len(ASCII_LOGO) else ""
+        right = rendered[index] if index < len(rendered) else ""
+        left = P.cyan(left_plain.ljust(logo_width))
+        print(f"  {left}{right}")
+    print()
+    print(f"  {P.saffron('Zero-Setup Linux for CS Students & Everyday Users')}")
+    print(f"  {P.dim('Independent community remix based on Ubuntu 24.04 LTS - not affiliated with Canonical.')}")
+    print()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# shivaay doctor
+# --------------------------------------------------------------------------
+DOCTOR_TOOLS: list[tuple[str, list[str], str]] = [
+    ("git", ["--version"], "sudo apt install git"),
+    ("gcc", ["--version"], "sudo apt install build-essential"),
+    ("g++", ["--version"], "sudo apt install build-essential"),
+    ("gdb", ["--version"], "sudo apt install gdb"),
+    ("cmake", ["--version"], "sudo apt install cmake"),
+    ("make", ["--version"], "sudo apt install build-essential"),
+    ("clang", ["--version"], "sudo apt install clang"),
+    ("python3", ["--version"], "sudo apt install python3"),
+    ("pip3", ["--version"], "sudo apt install python3-pip"),
+    ("node", ["--version"], "sudo apt install nodejs npm"),
+    ("npm", ["--version"], "sudo apt install nodejs npm"),
+    ("java", ["-version"], "sudo apt install default-jdk"),
+    ("docker", ["--version"], "sudo apt install docker.io && sudo usermod -aG docker $USER"),
+    ("sqlite3", ["--version"], "sudo apt install sqlite3"),
+    ("jq", ["--version"], "sudo apt install jq"),
+    ("flatpak", ["--version"], "sudo apt install flatpak"),
+]
+
+VERSION_RE = re.compile(r"\d+(?:\.\d+)+")
+
+
+def probe_version(binary: str, args: list[str]) -> str:
+    try:
+        proc = subprocess.run(
+            [binary, *args],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "installed"
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = VERSION_RE.search(line)
+        if match:
+            return match.group(0)
+        return line[:48]
+    return "installed"
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    print()
+    print(P.bold_cyan("  ShivaayOS Dev Doctor"))
+    print(P.dim("  Checking your CS toolchain..."))
+    print()
+    ready = 0
+    missing: list[tuple[str, str]] = []
+    for name, version_args, hint in DOCTOR_TOOLS:
+        path = shutil.which(name)
+        if path:
+            version = probe_version(path, version_args)
+            ready += 1
+            status = P.green("OK     ")
+            detail = P.bold(f"{name:<9}") + " " + P.dim(f"{version:<14}") + " " + P.dim(path)
+        else:
+            status = P.red("MISSING")
+            detail = P.bold(f"{name:<9}") + " " + P.yellow("not found")
+            missing.append((name, hint))
+        print(f"  [{status}] {detail}")
+    total = len(DOCTOR_TOOLS)
+    print()
+    summary_color = P.green if not missing else P.yellow
+    print(f"  {summary_color(f'{ready}/{total} tools ready')}")
+    if missing:
+        print()
+        print(P.bold("  Install hints:"))
+        seen_hints: set[str] = set()
+        for name, hint in missing:
+            if hint in seen_hints:
+                continue
+            seen_hints.add(hint)
+            names = ", ".join(n for n, h in missing if h == hint)
+            print(f"    {P.cyan(names):<28} {hint}" if not P.enabled else f"    {P.cyan(f'{names:<24}')} {hint}")
+        print()
+        print(f"  {P.dim('Tip: `shivaay setup-dev <web|cpp|python|java|all> --apply` installs tracks for you.')}")
+    else:
+        print(f"  {P.saffron('Everything is ready. Go build something.')}")
+    print()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# /etc/hosts study block management
+# --------------------------------------------------------------------------
+def strip_block_lines(lines: list[str]) -> list[str]:
+    """Remove everything between the study-block markers (inclusive)."""
+    out: list[str] = []
+    inside = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == BLOCK_BEGIN:
+            inside = True
+            continue
+        if stripped == BLOCK_END:
+            inside = False
+            continue
+        if not inside:
+            out.append(line)
+    return out
+
+
+def read_hosts_lines() -> list[str]:
+    try:
+        return HOSTS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def write_hosts_lines(lines: list[str]) -> None:
+    """Atomically replace /etc/hosts preserving its mode."""
+    try:
+        mode = HOSTS_FILE.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    content = "\n".join(lines).rstrip("\n") + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix="shivaay-hosts-", dir=str(HOSTS_FILE.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, HOSTS_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def hosts_has_block(lines: list[str]) -> bool:
+    return any(line.strip() == BLOCK_BEGIN for line in lines)
+
+
+def apply_study_block(domains: list[str]) -> None:
+    lines = strip_block_lines(read_hosts_lines())
+    while lines and lines[-1].strip() == "":
+        lines.pop()
+    block = [BLOCK_BEGIN]
+    seen: set[str] = set()
+    for domain in domains:
+        candidates = [domain]
+        if not domain.startswith("www."):
+            candidates.append(f"www.{domain}")
+        for host in candidates:
+            if host in seen:
+                continue
+            seen.add(host)
+            block.append(f"127.0.0.1 {host}")
+    block.append(BLOCK_END)
+    write_hosts_lines(lines + [""] + block)
+
+
+def remove_study_block() -> bool:
+    lines = read_hosts_lines()
+    if not hosts_has_block(lines):
+        return False
+    cleaned = strip_block_lines(lines)
+    while cleaned and cleaned[-1].strip() == "":
+        cleaned.pop()
+    write_hosts_lines(cleaned + [""])
+    return True
+
+
+def require_root(action: str) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise PermissionError(
+            f"{action} needs root to edit {HOSTS_FILE}. Re-run with sudo, e.g. `sudo shivaay ...`."
+        )
+
+
+def format_clock(seconds: int) -> str:
+    minutes, secs = divmod(max(seconds, 0), 60)
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def run_pomodoro(minutes: int, domains: list[str] | None) -> int:
+    total_seconds = minutes * 60
+    block_applied = False
+    if domains is not None:
+        require_root("Study site blocking")
+        apply_study_block(domains)
+        block_applied = True
+        print(P.green(f"Blocked {len(domains)} distraction domains in {HOSTS_FILE}."))
+        print(P.dim("They will be restored automatically when the session ends."))
+        print()
+
+    label = P.bold_cyan(f"ShivaayOS Study Session - {minutes} minute{'s' if minutes != 1 else ''}")
+    print(label)
+    if not domains:
+        print(P.dim("Tip: add --block next time (with sudo) to mute distraction sites."))
+    print(P.dim("Press Ctrl+C to end the session early."))
+    print()
+
+    interactive = sys.stdout.isatty()
+    start = time.monotonic()
+    interrupted = False
+    try:
+        while True:
+            elapsed = time.monotonic() - start
+            remaining = total_seconds - elapsed
+            if remaining <= 0:
+                break
+            if interactive:
+                done = int(elapsed)
+                bar_width = 30
+                filled = int(bar_width * min(elapsed / total_seconds, 1.0))
+                bar = "█" * filled + "░" * (bar_width - filled)
+                line = f"  {P.saffron(format_clock(int(remaining) + 1))}  {P.cyan(bar)}  {P.dim(f'{int(elapsed / total_seconds * 100):3d}%')}"
+                sys.stdout.write("\r" + line + " " * 6)
+                sys.stdout.flush()
+                time.sleep(min(0.5, remaining))
+            else:
+                time.sleep(min(5.0, remaining))
+    except KeyboardInterrupt:
+        interrupted = True
+        print()
+        print(P.yellow("Session interrupted."))
+    finally:
+        if interactive:
+            sys.stdout.write("\r" + " " * 72 + "\r")
+            sys.stdout.flush()
+        if block_applied:
+            try:
+                if remove_study_block():
+                    print(P.green(f"Restored {HOSTS_FILE}: distraction block removed."))
+            except OSError as exc:
+                eprint(P.red(f"Could not restore {HOSTS_FILE}: {exc}"))
+                eprint("Run `sudo shivaay study unblock` to clean it up manually.")
+
+    if interrupted:
+        return 0
+
+    print()
+    print(P.green(f"  Session complete: {minutes} focused minute{'s' if minutes != 1 else ''} done."))
+    print(f"  {P.saffron('Take a 5 minute break - stretch, drink water, look away from the screen.')}")
+    print("\a", end="", flush=True)
+    return 0
+
+
+def cmd_study_start(args: argparse.Namespace) -> int:
+    domains: list[str] | None = None
+    if args.block:
+        raw = args.domains
+        if raw:
+            domains = []
+            for item in raw.split(","):
+                domain = item.strip().lower()
+                if not domain:
+                    continue
+                if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", domain) or "." not in domain:
+                    eprint(f"shivaay: invalid domain for --domains: {domain!r}")
+                    return 2
+                domains.append(domain)
+            if not domains:
+                eprint("shivaay: --domains needs at least one domain")
+                return 2
+        else:
+            domains = list(DEFAULT_BLOCK_DOMAINS)
+    elif args.domains:
+        eprint("shivaay: --domains only makes sense together with --block")
+        return 2
+    return run_pomodoro(args.minutes, domains)
+
+
+def cmd_study_unblock(_args: argparse.Namespace) -> int:
+    lines = read_hosts_lines()
+    if not hosts_has_block(lines):
+        print(P.green("No active study block found in /etc/hosts. Nothing to do."))
+        return 0
+    require_root("Removing the study block")
+    if remove_study_block():
+        print(P.green("Removed the ShivaayOS study block from /etc/hosts."))
+    else:
+        print(P.green("No active study block found in /etc/hosts. Nothing to do."))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# shivaay setup-dev
+# --------------------------------------------------------------------------
+DEV_TRACKS: dict[str, list[str]] = {
+    "web": ["nodejs", "npm", "git", "curl", "build-essential"],
+    "cpp": ["build-essential", "gcc", "g++", "gdb", "cmake", "make", "clang", "valgrind"],
+    "python": ["python3", "python3-pip", "python3-venv", "python3-dev"],
+    "java": ["default-jdk"],
+}
+DEV_TRACKS["all"] = sorted({pkg for pkgs in DEV_TRACKS.values() for pkg in pkgs})
+
+
+def cmd_setup_dev(args: argparse.Namespace) -> int:
+    packages = DEV_TRACKS[args.track]
+    install_cmd = "sudo apt-get update && sudo apt-get install -y " + " ".join(packages)
+    print()
+    print(f"{P.bold_cyan('ShivaayOS setup-dev')} track: {P.saffron(args.track)}")
+    print(f"  Packages: {', '.join(packages)}")
+    print()
+    if not args.apply:
+        print("  Dry print only. Run this command to install:")
+        print(f"    {P.cyan(install_cmd)}")
+        print()
+        print(P.dim("  Or re-run with --apply: shivaay setup-dev " + args.track + " --apply"))
+        print()
+        return 0
+
+    if os.name != "posix":
+        eprint("shivaay: --apply is only supported on apt-based Linux systems.")
+        return 1
+    if shutil.which("apt-get") is None:
+        eprint("shivaay: apt-get was not found on this system.")
+        return 1
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        sudo = shutil.which("sudo")
+        if not sudo:
+            eprint("shivaay: --apply needs root (or sudo) to run apt-get.")
+            return 1
+        prefix = [sudo]
+    else:
+        prefix = []
+
+    subprocess.run([*prefix, "apt-get", "update"], check=True)
+    subprocess.run([*prefix, "apt-get", "install", "-y", *packages], check=True)
+    print(P.green("  Done. Track installed: " + args.track))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# shivaay cheatsheet
+# --------------------------------------------------------------------------
+CHEATSHEETS: dict[str, str] = {
+    "git": """\
+GIT CHEATSHEET
+==============
+Setup
+  git config --global user.name "Your Name"
+  git config --global user.email "you@example.com"
+  git config --global init.defaultBranch main
+  git config --list --show-origin
+
+Start & clone
+  git init                      create a repo in the current folder
+  git clone <url> [dir]         copy a remote repo locally
+  git clone --depth 1 <url>     shallow clone (latest commit only)
+
+Everyday loop
+  git status                    what changed / what is staged
+  git diff                      unstaged changes
+  git diff --staged             staged changes
+  git add <file>                stage one file
+  git add -p                    stage hunks interactively
+  git commit -m "message"       commit staged work
+  git commit --amend --no-edit  add staged changes to last commit
+
+Branches
+  git switch -c feature/x       create + switch to a new branch
+  git switch main               switch branch
+  git branch -a                 list local + remote branches
+  git merge feature/x           merge into current branch
+  git branch -d feature/x       delete a merged branch
+  git rebase main               replay current branch on top of main
+
+Remotes
+  git remote -v                 list remotes
+  git remote add origin <url>
+  git fetch origin              download refs without merging
+  git pull --rebase             fetch + rebase
+  git push -u origin main       first push with upstream
+  git push                      later pushes
+
+Undo & rescue
+  git restore <file>            discard working tree changes
+  git restore --staged <file>   unstage while keeping edits
+  git reset --soft HEAD~1       undo last commit, keep changes staged
+  git reset --hard HEAD~1       DESTRUCTIVE: drop last commit + changes
+  git revert <sha>              safe undo via new commit
+  git stash / git stash pop     park and restore work in progress
+  git reflog                    recover lost commits
+""",
+    "linux": """\
+LINUX COMMAND LINE CHEATSHEET
+=============================
+Files & folders
+  ls -lah            long listing, human sizes, hidden files
+  cd -               jump to previous directory
+  pwd                print working directory
+  cp -r src dst      copy folders recursively
+  mv src dst         move / rename
+  rm -rf dir         DESTRUCTIVE: delete folder recursively
+  find . -name '*.py' -mtime -7     find recent python files
+  du -sh *           size of each entry
+  df -h              free disk space
+
+Searching text
+  grep -rn "needle" .        recursive, case-sensitive search
+  rg "needle"                ripgrep: faster, respects .gitignore
+  rg -i -t py "class "       ignore case, only python files
+  fzf                        fuzzy finder (pipe from find/ls)
+  sed -n '10,20p' file       print lines 10-20
+
+Viewing
+  less +F logfile            follow a log file
+  tail -n 100 -f app.log     last 100 lines, follow
+  head -n 20 file            first 20 lines
+  wc -l file                 count lines
+  sort file | uniq -c | sort -nr
+
+Processes & ports
+  htop  or  btop             interactive monitors
+  ps aux | grep node         find a process
+  kill -9 <pid>              force kill
+  ss -tulpn                  listening sockets
+  lsof -i :3000              what is using port 3000
+
+Permissions & users
+  chmod +x script.sh         make executable
+  chmod 644 file              rw-r--r--
+  chown user:group file
+  sudo -i                    root shell
+  id                         current user and groups
+
+Archives & pipes
+  tar -czf out.tar.gz dir/   create tar.gz
+  tar -xzf out.tar.gz        extract tar.gz
+  unzip file.zip             extract zip
+  cmd1 | cmd2                pipe stdout into stdin
+  cmd > out.txt 2>&1         redirect stdout + stderr
+  cmd >> out.txt             append
+
+System
+  uname -r                   kernel version
+  systemctl status <svc>     service status
+  journalctl -u <svc> -f     service logs
+  shivaay fetch              ShivaayOS info card
+""",
+    "docker": """\
+DOCKER CHEATSHEET
+=================
+Images
+  docker pull nginx:alpine
+  docker images
+  docker rmi <image>
+  docker build -t myapp:1.0 .
+  docker build --no-cache -t myapp .
+  docker image prune -f
+
+Containers
+  docker run --rm -it ubuntu:24.04 bash
+  docker run -d --name web -p 8080:80 nginx:alpine
+  docker run -d -v "$PWD/data:/data" -e APP_ENV=dev myapp
+  docker ps                       running containers
+  docker ps -a                    include stopped
+  docker logs -f web              follow logs
+  docker exec -it web sh          shell inside a running container
+  docker stop web && docker rm web
+  docker restart web
+
+Compose (v2 plugin, no hyphen)
+  docker compose up -d            start stack in background
+  docker compose ps
+  docker compose logs -f api
+  docker compose exec api bash
+  docker compose down             stop + remove containers/network
+  docker compose down -v          also remove named volumes
+  docker compose build --pull
+
+Housekeeping
+  docker system df                disk usage breakdown
+  docker system prune -af         remove unused images/containers
+  docker volume ls
+  docker network ls
+
+Minimal Dockerfile (Python)
+  FROM python:3.12-slim
+  WORKDIR /app
+  COPY requirements.txt .
+  RUN pip install --no-cache-dir -r requirements.txt
+  COPY . .
+  CMD ["python", "app.py"]
+
+Notes
+  - Add your user to the docker group once: sudo usermod -aG docker $USER
+    then log out and back in.
+  - Always pin base image tags in real projects.
+  - Never bake secrets (API keys, tokens) into image layers.
+""",
+    "gcc": """\
+GCC / G++ / CMAKE CHEATSHEET
+============================
+Compile & link
+  gcc main.c -o main                     C, C17
+  gcc -std=c17 -Wall -Wextra -Werror main.c -o main
+  gcc -g -O0 main.c -o main              debug build (gdb symbols)
+  gcc -O2 main.c -o main                 optimised build
+  g++ main.cpp -o main                   C++
+  g++ -std=c++20 -Wall -Wextra main.cpp -o main
+  gcc main.c -lm -o main                 link math library
+  gcc a.c b.c util.c -o app              multiple sources
+  gcc -c foo.c                           compile to foo.o
+  gcc foo.o bar.o -o app                 link objects
+
+Headers & libraries
+  gcc main.c -I./include -L./lib -lfoo   include + library paths
+  gcc -E main.c | less                   preprocessor output
+  gcc -M main.c                          list header dependencies
+
+Debugging (gdb)
+  gdb ./main
+    break main            set breakpoint
+    run                   start program
+    next / step           step over / into
+    print x               show variable
+    backtrace             call stack
+    quit
+
+Warnings & sanitizers
+  -fsanitize=address     catch memory errors (compile + link)
+  -fsanitize=undefined   catch UB
+  -fsanitize=thread      data races (link with -pthread)
+  valgrind --leak-check=full ./main
+
+CMake
+  cmake -S . -B build                    configure
+  cmake --build build -j"$(nproc)"       build
+  ctest --test-dir build --output-on-failure
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+
+Minimal CMakeLists.txt
+  cmake_minimum_required(VERSION 3.20)
+  project(app CXX)
+  set(CMAKE_CXX_STANDARD 20)
+  add_executable(app src/main.cpp)
+  target_compile_options(app PRIVATE -Wall -Wextra)
+""",
+    "python": """\
+PYTHON CHEATSHEET
+=================
+Environment
+  python3 --version
+  python3 -m venv .venv          create virtualenv in .venv
+  source .venv/bin/activate      activate (fish: .venv/bin/activate.fish)
+  deactivate
+  pip install requests           install into active venv
+  pip freeze > requirements.txt
+  pip install -r requirements.txt
+
+Run & inspect
+  python3 script.py
+  python3 -m http.server 8000    instant static file server
+  python3 -i script.py           drop into REPL after running
+  python3 -m pdb script.py       builtin debugger
+  help(obj)  dir(obj)  type(obj)
+
+Core idioms
+  with open("f.txt", encoding="utf-8") as fh:
+      text = fh.read()
+  from pathlib import Path
+  files = list(Path(".").glob("**/*.py"))
+  names = [x.strip().lower() for x in lines if x.strip()]
+  counts = {}
+  counts[word] = counts.get(word, 0) + 1   # or collections.Counter
+  for i, item in enumerate(items, start=1): ...
+  a, b = b, a                               # swap
+
+Comprehensions & generators
+  squares = [n * n for n in range(10) if n % 2 == 0]
+  lookup = {k: v for k, v in pairs}
+  total = sum(x for x in numbers)           # generator, no list built
+
+Data structures
+  list  []     append, extend, pop, sort(key=...)
+  tuple ()     immutable sequence
+  dict  {}     get, keys, values, items, setdefault
+  set   set()  add, union |, intersection &, difference -
+  collections.Counter, defaultdict, deque, heapq
+
+Classes & typing
+  @dataclass
+  class Point:
+      x: int
+      y: int = 0
+  def greet(name: str) -> str: ...
+
+Errors
+  try:
+      risky()
+  except (ValueError, OSError) as exc:
+      print(f"failed: {exc}")
+  finally:
+      cleanup()
+
+Testing
+  python3 -m unittest discover -v
+  pytest -q                       if pytest is installed
+""",
+    "sql": """\
+SQL CHEATSHEET (SQLite / PostgreSQL compatible core)
+====================================================
+Open sqlite3
+  sqlite3 school.db               open/create database file
+  .tables  .schema  .headers on  sqlite3 dot commands
+  .mode column  .width auto      pretty output
+  .quit
+
+Create
+  CREATE TABLE students (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    branch TEXT,
+    cgpa REAL CHECK (cgpa BETWEEN 0 AND 10),
+    joined DATE DEFAULT CURRENT_DATE
+  );
+  CREATE INDEX idx_students_branch ON students(branch);
+
+Insert / update / delete
+  INSERT INTO students (name, branch, cgpa) VALUES ('Asha', 'CSE', 8.9);
+  INSERT INTO students (name, branch, cgpa)
+    VALUES ('Ravi', 'ECE', 7.8), ('Meera', 'CSE', 9.4);
+  UPDATE students SET cgpa = cgpa + 0.2 WHERE id = 3;
+  DELETE FROM students WHERE cgpa < 5.0;
+
+Query
+  SELECT * FROM students LIMIT 10;
+  SELECT name, cgpa FROM students
+    WHERE branch = 'CSE' AND cgpa > 8
+    ORDER BY cgpa DESC;
+  SELECT DISTINCT branch FROM students;
+  SELECT branch, COUNT(*) AS n, AVG(cgpa) AS avg_cgpa
+    FROM students GROUP BY branch HAVING COUNT(*) > 1;
+  SELECT name, cgpa,
+    CASE WHEN cgpa >= 9 THEN 'A' WHEN cgpa >= 8 THEN 'B' ELSE 'C' END AS grade
+    FROM students;
+  SELECT name FROM students WHERE name LIKE 'A%';      -- prefix match
+  SELECT name FROM students WHERE cgpa BETWEEN 7 AND 9;
+  SELECT name FROM students WHERE branch IN ('CSE', 'IT');
+  SELECT COUNT(*) FROM students WHERE deleted_at IS NULL;
+
+Joins
+  SELECT s.name, c.title
+    FROM students s
+    JOIN enrollments e ON e.student_id = s.id
+    JOIN courses c ON c.id = e.course_id;
+  -- LEFT JOIN keeps unmatched students
+  SELECT s.name, c.title
+    FROM students s
+    LEFT JOIN enrollments e ON e.student_id = s.id
+    LEFT JOIN courses c ON c.id = e.course_id;
+
+Aggregates & subqueries
+  SELECT branch, MAX(cgpa) FROM students GROUP BY branch;
+  SELECT name FROM students WHERE cgpa > (SELECT AVG(cgpa) FROM students);
+
+Transactions
+  BEGIN;
+  UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+  UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+  COMMIT;   -- or ROLLBACK;
+""",
+}
+
+
+def print_cheatsheet(topic: str) -> None:
+    text = CHEATSHEETS[topic].rstrip("\n")
+    if not P.enabled:
+        print(text)
+        return
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if index == 0:
+            print(P.bold_cyan(line))
+        elif set(line.strip()) == {"="} and line.strip():
+            print(P.cyan(line))
+        elif line and not line.startswith(" "):
+            print(P.saffron(line))
+        else:
+            print(line)
+
+
+def cmd_cheatsheet(args: argparse.Namespace) -> int:
+    topics = ", ".join(CHEATSHEETS)
+    if args.topic is None:
+        print()
+        print(P.bold_cyan("ShivaayOS offline cheatsheets"))
+        print(f"  Usage: {P.cyan('shivaay cheatsheet <topic>')}")
+        print(f"  Topics: {topics}")
+        print()
+        return 0
+    print()
+    print_cheatsheet(args.topic)
+    print()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# study list-domains helper (handy for --domains)
+# --------------------------------------------------------------------------
+def cmd_study_domains(_args: argparse.Namespace) -> int:
+    print()
+    print(P.bold_cyan("Default study block domains"))
+    for domain in DEFAULT_BLOCK_DOMAINS:
+        print(f"  {domain}")
+    print()
+    print(P.dim("Use your own list with: sudo shivaay study start 25 --block --domains a.com,b.com"))
+    print()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Argument parsing
+# --------------------------------------------------------------------------
+def positive_int_minutes(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("minutes must be a positive integer") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("minutes must be a positive integer")
+    if number > 600:
+        raise argparse.ArgumentTypeError("minutes must be 600 or less")
+    return number
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="shivaay",
+        description="ShivaayOS command line companion: fetch, doctor, study, setup-dev, cheatsheet.",
+        epilog="Examples: shivaay fetch | shivaay doctor | shivaay study start 25 --block | "
+        "shivaay setup-dev web --apply | shivaay cheatsheet git",
+    )
+    parser.add_argument("--version", action="version", version=f"shivaay {VERSION} (ShivaayOS)")
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
+
+    p_fetch = sub.add_parser("fetch", help="print the ShivaayOS ASCII emblem and system info")
+    p_fetch.set_defaults(func=cmd_fetch)
+
+    p_doctor = sub.add_parser("doctor", help="check the CS toolchain and print install hints")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_study = sub.add_parser("study", help="focus mode: Pomodoro timer and distraction blocking")
+    study_sub = p_study.add_subparsers(
+        dest="study_command", metavar="<start|unblock|domains>", required=True
+    )
+
+    p_start = study_sub.add_parser("start", help="start a Pomodoro countdown")
+    p_start.add_argument(
+        "minutes",
+        nargs="?",
+        default=25,
+        type=positive_int_minutes,
+        help="session length in minutes (default: 25, max: 600)",
+    )
+    p_start.add_argument(
+        "--block",
+        action="store_true",
+        help="block distraction domains in /etc/hosts for the session (needs sudo)",
+    )
+    p_start.add_argument(
+        "--domains",
+        metavar="a.com,b.com",
+        help="comma separated custom domains to block (implies --block list, still needs --block flag)",
+    )
+    p_start.set_defaults(func=cmd_study_start)
+
+    p_unblock = study_sub.add_parser("unblock", help="remove the ShivaayOS study block from /etc/hosts")
+    p_unblock.set_defaults(func=cmd_study_unblock)
+
+    p_domains = study_sub.add_parser("domains", help="list the default blocked study domains")
+    p_domains.set_defaults(func=cmd_study_domains)
+
+    p_setup = sub.add_parser("setup-dev", help="install or print CS track package commands")
+    p_setup.add_argument(
+        "track",
+        nargs="?",
+        default="all",
+        choices=["web", "cpp", "python", "java", "all"],
+        help="CS track to install (default: all)",
+    )
+    p_setup.add_argument("--apply", action="store_true", help="actually run the apt-get install commands")
+    p_setup.set_defaults(func=cmd_setup_dev)
+
+    p_cheat = sub.add_parser("cheatsheet", help="print offline CS cheatsheets")
+    p_cheat.add_argument(
+        "topic",
+        nargs="?",
+        choices=list(CHEATSHEETS.keys()),
+        help="cheatsheet topic: " + ", ".join(CHEATSHEETS.keys()),
+    )
+    p_cheat.set_defaults(func=cmd_cheatsheet)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help(sys.stderr)
+        return 2
+    try:
+        return int(args.func(args))
+    except PermissionError as exc:
+        eprint(f"shivaay: {exc}")
+        return 1
+    except subprocess.CalledProcessError as exc:
+        eprint(f"shivaay: command failed with exit code {exc.returncode}: {' '.join(map(str, exc.cmd))}")
+        return 1
+    except OSError as exc:
+        eprint(f"shivaay: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        eprint("\nshivaay: interrupted")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

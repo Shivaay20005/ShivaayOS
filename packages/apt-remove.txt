@@ -1,0 +1,14 @@
+# ShivaayOS — optional bloat trimmed from the remaster.
+# Comment a line out if you want to keep that package.
+
+aisleriot
+gnome-mahjongg
+gnome-mines
+gnome-sudoku
+gnome-music
+totem
+rhythmbox
+transmission-gtk
+cheese
+shotwell
+thunderbird

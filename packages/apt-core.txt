@@ -1,0 +1,39 @@
+# ShivaayOS — everyday desktop essentials
+# One package per line. Blank lines and comments are ignored.
+
+# Media playback
+vlc
+vlc-l10n
+gstreamer1.0-plugins-good
+gstreamer1.0-plugins-bad
+gstreamer1.0-plugins-ugly
+gstreamer1.0-libav
+ubuntu-restricted-addons
+
+# Office & documents
+libreoffice
+libreoffice-gnome
+libreoffice-gtk3
+libreoffice-l10n-en-gb
+libreoffice-l10n-hi
+
+# GNOME polish
+gnome-tweaks
+gnome-shell-extension-manager
+gnome-software-plugin-flatpak
+flatpak
+
+# Archives
+p7zip-full
+unrar
+zip
+unzip
+
+# Terminal quality-of-life
+btop
+ripgrep
+fzf
+tmux
+fastfetch
+fonts-jetbrains-mono
+ca-certificates

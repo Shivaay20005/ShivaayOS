@@ -1,0 +1,144 @@
+name: Validate ShivaayOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Lint, syntax and CLI smoke tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Shell syntax (bash -n)
+        run: |
+          set -euo pipefail
+          for script in scripts/*.sh; do
+            echo "bash -n $script"
+            bash -n "$script"
+          done
+          bash -n gnome/terminal/shivaay-bashrc.sh
+
+      - name: ShellCheck (errors only)
+        run: |
+          set -euo pipefail
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error -x scripts/*.sh gnome/terminal/shivaay-bashrc.sh
+          else
+            echo "shellcheck not installed; skipping"
+          fi
+
+      - name: Python compile
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            tools/shivaay-cli/shivaay \
+            tools/shivaay-welcome/shivaay_welcome.py \
+            tools/asset-gen/make_plymouth_logo.py
+          echo "py_compile passed"
+
+      - name: Validate branding configs and package lists
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+
+          root = pathlib.Path(".")
+
+          config_path = root / "branding" / "fastfetch" / "config.jsonc"
+          config = json.loads(config_path.read_text(encoding="utf-8"))
+          assert isinstance(config.get("modules"), list) and config["modules"], "fastfetch modules missing"
+          assert config["logo"]["source"].endswith("shivaay-ascii.txt"), "fastfetch logo source unexpected"
+          print(f"fastfetch config OK ({len(config['modules'])} modules)")
+
+          for name in ("apt-core.txt", "apt-cs-dev.txt", "apt-remove.txt", "flatpak-apps.txt"):
+              path = root / "packages" / name
+              entries = [
+                  line.strip()
+                  for line in path.read_text(encoding="utf-8").splitlines()
+                  if line.strip() and not line.lstrip().startswith("#")
+              ]
+              assert entries, f"{path} has no active entries"
+              for entry in entries:
+                  assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", entry), f"bad entry in {name}: {entry!r}"
+              print(f"{name}: {len(entries)} entries")
+
+          for rel in (
+              "branding/os-release",
+              "branding/lsb-release",
+              "branding/issue",
+              "branding/issue.net",
+              "branding/logo/shivaay-logo.png",
+              "branding/fastfetch/shivaay-ascii.txt",
+              "branding/grub/shivaayos.cfg",
+              "branding/plymouth/shivaayos/shivaayos.plymouth",
+              "branding/plymouth/shivaayos/shivaayos.script",
+          ):
+              assert (root / rel).is_file(), f"missing branding file: {rel}"
+          print("branding files present")
+
+          logo = (root / "branding" / "logo" / "shivaay-logo.png").read_bytes()
+          assert logo.startswith(b"\x89PNG\r\n\x1a\n"), "branding/logo/shivaay-logo.png is not a PNG"
+          print(f"logo PNG OK ({len(logo)} bytes)")
+
+          wallpaper = (root / "branding" / "wallpaper" / "shivaay-wallpaper.jpg").read_bytes()
+          is_png = wallpaper.startswith(b"\x89PNG\r\n\x1a\n")
+          is_jpeg = wallpaper[:2] == b"\xff\xd8" and wallpaper[-2:] == b"\xff\xd9"
+          assert is_png or is_jpeg, "wallpaper is neither a valid PNG nor a valid JPEG"
+          assert len(wallpaper) > 4096, "wallpaper looks suspiciously small"
+          kind = "PNG" if is_png else "JPEG"
+          print(f"wallpaper {kind} OK ({len(wallpaper)} bytes)")
+
+          desktop = (root / "branding" / "desktop" / "shivaayos-welcome.desktop").read_text(encoding="utf-8")
+          assert desktop.startswith("[Desktop Entry]"), "desktop file must start with [Desktop Entry]"
+          assert "Exec=shivaay-welcome" in desktop, "desktop Exec= line missing"
+          print("desktop entry OK")
+          PY
+
+      - name: CLI smoke tests
+        run: |
+          set -euo pipefail
+          shivaay() { python3 tools/shivaay-cli/shivaay "$@"; }
+          shivaay --version
+          shivaay fetch
+          shivaay doctor
+          shivaay cheatsheet git
+          for topic in linux docker gcc python sql; do
+            shivaay cheatsheet "$topic" >/dev/null
+          done
+          shivaay setup-dev web
+          shivaay setup-dev all >/dev/null
+          shivaay study domains >/dev/null
+          if shivaay study start 0 >/dev/null 2>&1; then
+            echo "expected exit code 2 for invalid minutes"
+            exit 1
+          fi
+          if shivaay study start 10 --domains example.com >/dev/null 2>&1; then
+            echo "expected exit code 2 for --domains without --block"
+            exit 1
+          fi
+          if shivaay cheatsheet not-a-topic >/dev/null 2>&1; then
+            echo "expected exit code 2 for invalid cheatsheet topic"
+            exit 1
+          fi
+          echo "CLI smoke tests passed"
+
+      - name: Welcome app and asset generator checks
+        run: |
+          set -euo pipefail
+          python3 tools/shivaay-welcome/shivaay_welcome.py --version
+          env -u DISPLAY -u WAYLAND_DISPLAY python3 tools/shivaay-welcome/shivaay_welcome.py
+          python3 tools/asset-gen/make_plymouth_logo.py /tmp/shivaay-logo.png
+          file /tmp/shivaay-logo.png
+
+      - name: ISO build orchestrator dry-run
+        run: bash scripts/build-iso.sh --dry-run

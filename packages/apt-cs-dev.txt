@@ -1,0 +1,40 @@
+# ShivaayOS — CS student development core
+# Preinstalled on the ISO so `shivaay doctor` is green on first boot.
+
+# C / C++ toolchain
+build-essential
+gcc
+g++
+gdb
+cmake
+make
+clang
+valgrind
+pkg-config
+
+# Version control & GitHub CLI
+git
+gh
+
+# Scripting & data
+python3
+python3-pip
+python3-venv
+python3-dev
+sqlite3
+jq
+
+# JS / Node
+nodejs
+npm
+
+# Java
+default-jdk
+
+# Network & terminal utilities
+curl
+wget
+dnsutils
+
+# Linters
+shellcheck

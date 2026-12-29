@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=ShivaayOS
+Description=ShivaayOS boot splash with the golden Shivaay emblem
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/shivaayos
+ScriptFile=/usr/share/plymouth/themes/shivaayos/shivaayos.script

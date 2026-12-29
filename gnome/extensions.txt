@@ -1,0 +1,22 @@
+# ShivaayOS curated optional GNOME Shell extensions.
+# Install via "Extension Manager" (preinstalled) or:
+#   gnome-extensions install <extension-id>
+# Lines starting with # are ignored by tools that read this list.
+
+# AppIndicator / tray icon support (already enabled by default on Ubuntu)
+ubuntu-appindicators@ubuntu.com
+
+# Clipboard history indicator
+clipboard-indicator@tudmotu.com
+
+# CPU / RAM / temperature monitor in the top bar
+Vitals@CoreCoding.com
+
+# Fine-grained GNOME Shell tweaking (animations, padding, menus)
+just-perfection-desktop@just-perfection
+
+# Window title in the top bar / focus indicators
+space-bar@lupantg
+
+# Lightweight system monitor in the panel
+system-monitor@gnome-shell-extensions.gcampax.github.com

@@ -1,0 +1,21 @@
+# ShivaayOS — recommended Flatpak apps (Flathub app IDs).
+# Optional: install from the Welcome app or run:
+#   flatpak install -y flathub <app-id>
+
+# Code editor
+com.visualstudio.code
+
+# Note taking
+md.obsidian.Obsidian
+
+# Communication
+com.discordapp.Discord
+
+# Music streaming
+com.spotify.Client
+
+# Sandbox permissions manager
+com.github.tchx84.Flatseal
+
+# Resources monitor
+io.missioncenter.MissionCenter
